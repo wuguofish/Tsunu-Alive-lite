@@ -199,6 +199,18 @@ fn split_complete_lines(
     }
 }
 
+/// 把 reader 接下來最多 `limit` 個位元組讀進 buf，取代原本的內容。
+///
+/// buf 由呼叫端重複使用，長到夠大之後就不再配置記憶體。需要長大而系統給不出記憶體時
+/// 回傳 `OutOfMemory`：一般的 `Vec` 配置失敗會中止整個程式，這裡讓呼叫端可以跳過這一輪。
+fn read_chunk(reader: &mut impl Read, limit: usize, buf: &mut Vec<u8>) -> std::io::Result<()> {
+    buf.clear();
+    buf.try_reserve(limit)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::OutOfMemory, error))?;
+    reader.take(limit as u64).read_to_end(buf)?;
+    Ok(())
+}
+
 /// 啟動 JSONL watcher（背景輪詢）
 /// session_id: 已知的 session ID（續接對話時有），None 表示新對話（等新檔案出現）
 #[tauri::command]
@@ -227,6 +239,7 @@ async fn start_jsonl_watcher(
         let mut target_file: Option<PathBuf> = None;
         let mut last_offset: u64 = 0;
         let mut skipping_oversized_line = false;
+        let mut chunk: Vec<u8> = Vec::new();
 
         // 記錄啟動前已存在的檔案（用於偵測新檔案）
         let mut existing_files: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
@@ -280,10 +293,8 @@ async fn start_jsonl_watcher(
                     }
                 }
 
-                // 讀取目標檔案的新內容（seek-based、只 alloc 新增段）
-                // Why: 原本 fs::read_to_string 每次 read 整個檔（MB 級）、系統 RAM 緊張時會
-                //      觸發 Rust allocator abort（0xc0000409）、整個 Tauri main process 倒
-                // 每次最多讀 4MB，避免單次大量輸出時 allocator abort
+                // 只讀檔案新增的部分，每次最多 4MB，讀進重複使用的 chunk。
+                // 系統記憶體吃緊、chunk 要不到空間時跳過這一輪，offset 不動，下一輪再讀同一段。
                 const MAX_CHUNK: u64 = 4 * 1024 * 1024;
                 if let Some(ref path) = target_file {
                     let current_size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
@@ -291,12 +302,11 @@ async fn start_jsonl_watcher(
                         if let Ok(mut file) = fs::File::open(path) {
                             if file.seek(SeekFrom::Start(last_offset)).is_ok() {
                                 let to_read = (current_size - last_offset).min(MAX_CHUNK) as usize;
-                                let mut buf = Vec::with_capacity(to_read);
-                                if file.take(to_read as u64).read_to_end(&mut buf).is_ok() {
-                                    let chunk_full = buf.len() as u64 == MAX_CHUNK;
+                                if read_chunk(&mut file, to_read, &mut chunk).is_ok() {
+                                    let chunk_full = chunk.len() as u64 == MAX_CHUNK;
                                     let (lines, consumed) =
-                                        split_complete_lines(&buf, chunk_full, &mut skipping_oversized_line);
-                                    if let Ok(text) = std::str::from_utf8(&buf[lines]) {
+                                        split_complete_lines(&chunk, chunk_full, &mut skipping_oversized_line);
+                                    if let Ok(text) = std::str::from_utf8(&chunk[lines]) {
                                         for line in text.lines() {
                                             if line.trim().is_empty() { continue; }
                                             process_jsonl_line(line, &app_clone);
@@ -447,6 +457,33 @@ mod tests {
         let (lines, consumed) = split_complete_lines(b"zz\n{\"ok\":1}\n{\"next", false, &mut skipping);
         assert_eq!((lines, consumed), (3..12, 12));
         assert!(!skipping);
+    }
+
+    #[test]
+    fn read_chunk_reads_at_most_the_limit() {
+        let mut buf = Vec::new();
+        read_chunk(&mut &b"abcdefgh"[..], 5, &mut buf).unwrap();
+        assert_eq!(buf, b"abcde");
+    }
+
+    #[test]
+    fn read_chunk_replaces_previous_contents_and_reuses_the_buffer() {
+        let mut buf = Vec::new();
+        read_chunk(&mut &b"first chunk"[..], 64, &mut buf).unwrap();
+        let (address, capacity) = (buf.as_ptr(), buf.capacity());
+
+        read_chunk(&mut &b"second"[..], 64, &mut buf).unwrap();
+        assert_eq!(buf, b"second");
+        assert_eq!((buf.as_ptr(), buf.capacity()), (address, capacity));
+    }
+
+    #[test]
+    fn read_chunk_reports_out_of_memory_instead_of_aborting() {
+        // 64TB：系統配置器一定回 null。沒有 try_reserve 的話，這裡會讓整個測試行程中止。
+        let mut buf = Vec::new();
+        let error = read_chunk(&mut &b"data"[..], 1 << 46, &mut buf).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::OutOfMemory);
+        assert!(buf.is_empty());
     }
 
     #[test]
